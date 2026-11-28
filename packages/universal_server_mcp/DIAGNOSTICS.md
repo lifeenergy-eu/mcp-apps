@@ -1,0 +1,7 @@
+# Server MCP failure diagnostics
+
+Source-only change. Existing authorization, root ownership checks, request limits, sudo binding, operation dispatch and rejection semantics remain in place. Failure replies carry the MCP-generated request ID; detailed root/executor reasons are in local AUTHPRIV syslog under `universal-server-mcp`. Existing root result audit line format is retained. The app writes sanitized failure metadata to its existing service journal. No raw requests, paths, exception text, stdout/stderr, command arguments, credentials, or environment are added to logs. Existing command output response behavior is unchanged.
+
+Examples: `journalctl -t universal-server-mcp --since '-15 min'` and `journalctl -u <existing-server-mcp-unit> --since '-15 min'` (administrator access only). A request may have failed after a filesystem mutation (e.g. directory fsync); check state before retrying. Do not retry automatically. A pre-profile or malformed request can lack a trusted correlation ID. If local logging is unavailable, the denial remains in force.
+
+Preserves the already-running 120-second limit response `TIMEOUT_MAX_120_SECONDS`, previously absent from this source snapshot. No deployment bindings, authentication, target identities or signing policy are modified. Host-specific extensions must be retained. Oracle's separate runtime profile is not included in the existing four-target signed release contract and must be reconciled separately before any rollout.

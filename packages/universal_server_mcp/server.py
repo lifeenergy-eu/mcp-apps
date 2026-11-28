@@ -3,6 +3,7 @@
 from __future__ import annotations
 import base64
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -62,15 +63,44 @@ WR={'readOnlyHint':False,'destructiveHint':True,'openWorldHint':False}
 
 def invoke(op: str, **kw: Any) -> dict[str,Any]:
     request={'operation':op,'request_id':'MIG-'+secrets.token_hex(20),**kw}
+    rid=request['request_id']
+    logger=logging.getLogger('universal-server-mcp')
+    def failure(code, reason, **meta):
+        logger.warning('helper_failure target=%s operation=%s request_id=%s reason=%s metadata=%s',
+                       PROFILE['target_id'],op,rid,reason,json.dumps(meta,sort_keys=True))
+        return {'status':'ERROR','code':code,'request_id':rid}
+    stage='HELPER_START'
     try:
         result=subprocess.run(['/usr/bin/sudo','-n','/usr/bin/python3','-I',HELPER],
-            input=json.dumps(request),text=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            input=json.dumps(request),text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
             timeout=140,check=False,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
-        if len(result.stdout)>100000: return {'status':'ERROR','code':'OUTPUT_TOO_LARGE'}
-        output=json.loads(result.stdout)
-        return output if isinstance(output,dict) else {'status':'ERROR','code':'INVALID_REPLY'}
-    except (OSError,ValueError,subprocess.TimeoutExpired):
-        return {'status':'ERROR','code':'ROOT_HELPER_FAILURE'}
+        stage='HELPER_REPLY'
+        # Classify fixed sudo/traceback markers, never log or return stderr text.
+        err=result.stderr or ''
+        hint=('SUDO_AUTH_REQUIRED' if 'sudo: a password is required' in err else
+              'SUDO_DENIED' if 'not allowed to execute' in err or 'not in the sudoers' in err else
+              'HELPER_TRACEBACK' if 'Traceback (most recent call last):' in err else
+              'STDERR_PRESENT' if err else 'NO_STDERR')
+        meta={'returncode':result.returncode,'stderr_hint':hint}
+        if len(result.stdout)>100000:
+            return failure('OUTPUT_TOO_LARGE','HELPER_OUTPUT_TOO_LARGE',**meta)
+        try:
+            output=json.loads(result.stdout)
+        except ValueError:
+            return failure('ROOT_HELPER_FAILURE','HELPER_EMPTY_REPLY' if not result.stdout else 'HELPER_INVALID_JSON',**meta)
+        if not isinstance(output,dict):
+            return failure('INVALID_REPLY','HELPER_REPLY_NOT_OBJECT',**meta)
+        if output.get('status') != 'PASS':
+            logger.warning('helper_nonpass target=%s operation=%s request_id=%s returncode=%s stderr_hint=%s',
+                           PROFILE['target_id'],op,rid,result.returncode,hint)
+            output['request_id']=rid
+        return output
+    except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
+        meta={'exception':type(exc).__name__}
+        if isinstance(exc,OSError) and isinstance(exc.errno,int):
+            meta['errno']=exc.errno
+        return failure('ROOT_HELPER_FAILURE',stage,**meta)
+
 
 @MCP.tool(annotations=RO)
 def connector_health()->dict[str,Any]:
