@@ -69,10 +69,16 @@ def invoke(op: str, **kw: Any) -> dict[str,Any]:
         logger.warning('helper_failure target=%s operation=%s request_id=%s reason=%s metadata=%s',
                        PROFILE['target_id'],op,rid,reason,json.dumps(meta,sort_keys=True))
         return {'status':'ERROR','code':code,'request_id':rid}
-    stage='HELPER_START'
+    stage='REQUEST_SERIALIZE'
     try:
+        payload=json.dumps(request)
+        # Match the existing root helper limit before spawning sudo; root still
+        # independently enforces the same bound on the actual input bytes.
+        if len(payload.encode('utf-8'))>1_100_000:
+            return failure('REQUEST_TOO_LARGE','REQUEST_TOO_LARGE',maximum_bytes=1_100_000)
+        stage='HELPER_START'
         result=subprocess.run(['/usr/bin/sudo','-n','/usr/bin/python3','-I',HELPER],
-            input=json.dumps(request),text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+            input=payload,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
             timeout=140,check=False,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
         stage='HELPER_REPLY'
         # Classify fixed sudo/traceback markers, never log or return stderr text.
@@ -95,7 +101,9 @@ def invoke(op: str, **kw: Any) -> dict[str,Any]:
                            PROFILE['target_id'],op,rid,result.returncode,hint)
             output['request_id']=rid
         return output
-    except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        return failure('ROOT_HELPER_TIMEOUT','ROOT_HELPER_TIMEOUT',timeout_seconds=140)
+    except (OSError,ValueError) as exc:
         meta={'exception':type(exc).__name__}
         if isinstance(exc,OSError) and isinstance(exc.errno,int):
             meta['errno']=exc.errno

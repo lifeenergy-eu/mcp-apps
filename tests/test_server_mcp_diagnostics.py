@@ -57,6 +57,24 @@ class DiagnosticsTest(unittest.TestCase):
             run.side_effect=subprocess.TimeoutExpired(MARKER,1)
             self.assertEqual(self.admin.execute({'operation':'run','argv':[MARKER],'timeout_seconds':1,'request_id':RID})['code'],'TIMEOUT')
             self.assertEqual(self.event(emit)[1]['reason'],'TIMEOUT')
+    def test_argument_limits(self):
+        with patch.object(self.admin,'_emit') as emit,patch.object(self.admin.subprocess,'run') as run:
+            for argv,code in ((['x']*65,'ARGV_TOO_MANY_ITEMS'),(['x'*4097],'ARGUMENT_TOO_LONG')):
+                result=self.admin.execute({'operation':'run','argv':argv,'request_id':RID})
+                self.assertEqual(result['code'],code)
+                self.assertEqual(self.event(emit)[1]['stage'],'RUN_VALIDATE')
+            run.assert_not_called()
+            for argv in (['x']*64,['x'*4096]):
+                run.return_value=SimpleNamespace(returncode=0,stdout=b'',stderr=b'')
+                self.assertEqual(self.admin.execute({'operation':'run','argv':argv,'request_id':RID})['status'],'PASS')
+            run.side_effect=OSError(7,MARKER)
+            self.assertEqual(self.admin.execute({'operation':'run','argv':['x'],'request_id':RID})['code'],'OS_ARGUMENT_LIST_TOO_LONG')
+            self.assertEqual(self.event(emit)[1]['errno'],7)
+    def test_invalid_timeout(self):
+        with patch.object(self.admin,'_emit') as emit:
+            with self.assertRaises(self.admin.AdminError):
+                self.admin.execute({'operation':'run','argv':['true'],'timeout_seconds':MARKER,'request_id':RID})
+            self.assertEqual(self.event(emit)[1]['reason'],'INVALID_TIMEOUT')
     def test_nonzero(self):
         with patch.object(self.admin,'_emit') as emit,patch.object(self.admin.subprocess,'run',return_value=SimpleNamespace(returncode=7,stdout=b'',stderr=MARKER.encode())):
             self.assertEqual(self.admin.execute({'operation':'run','argv':['false'],'request_id':RID})['status'],'COMMAND_FAILED')
@@ -88,4 +106,13 @@ class DiagnosticsTest(unittest.TestCase):
             result=scope['invoke']('run',argv=['true'])
             self.assertEqual(result['code'],'ROOT_REQUEST_REJECTED')
             self.assertIn('request_id',result)
+        with patch.object(subprocess,'run') as run,self.assertLogs('universal-server-mcp',level='WARNING') as logs:
+            result=scope['invoke']('run',argv=[MARKER*100000])
+            self.assertEqual(result['code'],'REQUEST_TOO_LARGE')
+            self.assertNotIn(MARKER,str(logs.output))
+            run.assert_not_called()
+        with patch.object(subprocess,'run',side_effect=subprocess.TimeoutExpired(MARKER,140)),self.assertLogs('universal-server-mcp',level='WARNING') as logs:
+            result=scope['invoke']('run',argv=['true'])
+            self.assertEqual(result['code'],'ROOT_HELPER_TIMEOUT')
+            self.assertNotIn(MARKER,str(logs.output))
 if __name__=='__main__': unittest.main()

@@ -2,6 +2,7 @@
 """Shared host-local administrative executor for existing authenticated Server MCP root helper."""
 from __future__ import annotations
 import base64
+import errno
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,8 @@ ROOT = Path('/')
 MAX_PAYLOAD_BYTES = 1024 * 1024
 MAX_OUTPUT_BYTES = 32768
 MAX_COMMAND_SECONDS = 120
+MAX_ARGV_ITEMS = 64
+MAX_ARG_CHARS = 4096
 
 
 class AdminError(Exception):
@@ -135,9 +138,18 @@ def _execute(request: dict[str, Any]) -> dict[str, Any]:
     if op == 'run':
         stage = 'RUN_VALIDATE'
         argv = request.get('argv')
-        if not isinstance(argv,list) or not argv or len(argv)>64 or not all(isinstance(x,str) and x and '\x00' not in x and len(x)<=4096 for x in argv):
+        if not isinstance(argv,list) or not argv:
             raise AdminError('INVALID_ARGV')
-        timeout = int(request.get('timeout_seconds',30))
+        if len(argv)>MAX_ARGV_ITEMS:
+            return {'status':'FAIL_CLOSED','operation':op,'code':'ARGV_TOO_MANY_ITEMS','maximum_items':MAX_ARGV_ITEMS}
+        if not all(isinstance(x,str) and x and '\x00' not in x for x in argv):
+            raise AdminError('INVALID_ARGV')
+        if any(len(x)>MAX_ARG_CHARS for x in argv):
+            return {'status':'FAIL_CLOSED','operation':op,'code':'ARGUMENT_TOO_LONG','maximum_characters':MAX_ARG_CHARS}
+        try:
+            timeout = int(request.get('timeout_seconds',30))
+        except (ValueError,TypeError,OverflowError) as exc:
+            raise AdminError('INVALID_TIMEOUT') from exc
         if timeout > MAX_COMMAND_SECONDS:
             return {'status':'FAIL_CLOSED','operation':'run','code':'TIMEOUT_MAX_120_SECONDS','maximum_seconds':MAX_COMMAND_SECONDS}
         if timeout < 1:
@@ -149,7 +161,11 @@ def _execute(request: dict[str, Any]) -> dict[str, Any]:
             p = subprocess.run(argv,cwd=cwd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,timeout=timeout,check=False,env={'PATH':'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C.UTF-8'})
         except subprocess.TimeoutExpired:
-            return {'status':'FAIL_CLOSED','operation':op,'code':'TIMEOUT'}
+            return {'status':'FAIL_CLOSED','operation':op,'code':'TIMEOUT','timeout_seconds':timeout}
+        except OSError as exc:
+            if exc.errno == errno.E2BIG:
+                return {'status':'FAIL_CLOSED','operation':op,'code':'OS_ARGUMENT_LIST_TOO_LONG','errno':errno.E2BIG}
+            raise
         return {'status':'PASS' if p.returncode == 0 else 'COMMAND_FAILED','operation':op,
             'returncode':p.returncode,'stdout':p.stdout[:MAX_OUTPUT_BYTES].decode('utf-8','replace'),
             'stderr':p.stderr[:MAX_OUTPUT_BYTES].decode('utf-8','replace'),
@@ -176,8 +192,9 @@ def _diagnostic(request, *, exc=None, result=None, stage='REQUEST_PARSE'):
             tb = tb.tb_next
     elif result is not None:
         fields['reason'] = result.get('code','COMMAND_NONZERO_EXIT')
-        if isinstance(result.get('returncode'),int):
-            fields['returncode'] = result['returncode']
+        for name in ('returncode','errno','timeout_seconds','maximum_seconds','maximum_items','maximum_characters'):
+            if isinstance(result.get(name),int):
+                fields[name] = result[name]
     fields['stage'] = stage
     try:
         _emit('executor_failure',**fields)
@@ -192,7 +209,7 @@ def execute(request: dict[str, Any]) -> dict[str, Any]:
         _diagnostic(request,exc=exc)
         raise
     if result.get('status') != 'PASS':
-        _diagnostic(request,result=result,stage='RUN_SUBPROCESS' if result.get('code') != 'TIMEOUT_MAX_120_SECONDS' else 'RUN_VALIDATE')
+        _diagnostic(request,result=result,stage='RUN_VALIDATE' if result.get('code') in ('TIMEOUT_MAX_120_SECONDS','ARGV_TOO_MANY_ITEMS','ARGUMENT_TOO_LONG') else 'RUN_SUBPROCESS')
     return result
 
 

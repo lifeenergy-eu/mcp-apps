@@ -79,8 +79,11 @@ def main():
         spec.loader.exec_module(mod)
         stage='REQUEST_READ'
         raw=sys.stdin.buffer.read(MAX_REQUEST+1)
-        stage='REQUEST_LENGTH_INVALID'
-        if not raw or len(raw)>MAX_REQUEST:
+        stage='REQUEST_EMPTY'
+        if not raw:
+            raise ValueError('REQUEST_LENGTH_INVALID')
+        stage='REQUEST_TOO_LARGE'
+        if len(raw)>MAX_REQUEST:
             raise ValueError('REQUEST_LENGTH_INVALID')
         stage='REQUEST_JSON_INVALID'
         request=json.loads(raw)
